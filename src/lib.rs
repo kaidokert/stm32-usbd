@@ -50,4 +50,19 @@ pub unsafe trait UsbPeripheral: Send + Sync {
     /// packet memory. Implement the device's erratum workaround here; the OUT
     /// endpoint remains NAKed until the packet has been copied.
     fn wait_for_rx_memory() {}
+
+    /// Reports whether endpoint 0 may accept an OUT packet now.
+    ///
+    /// The peripheral gives no handshake to a SETUP that arrives while an
+    /// earlier endpoint 0 reception is unread, and a host sends the next SETUP
+    /// microseconds after a control read's status OUT. Software that can be
+    /// descheduled between an OUT arriving and reading it returns `false`
+    /// while that can happen; endpoint 0 then NAKs OUT packets, which the host
+    /// retries without limit.
+    ///
+    /// `poll` calls this on every call, so an implementation may track elapsed
+    /// time here.
+    fn ep0_out_ready(&self) -> bool {
+        true
+    }
 }

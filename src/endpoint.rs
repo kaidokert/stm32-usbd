@@ -159,7 +159,9 @@ impl<USB: UsbPeripheral> Endpoint<USB> {
         })
     }
 
-    pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
+    /// Reads a received packet. `arm` re-enables reception; otherwise the
+    /// endpoint NAKs OUT packets until [`Self::gate_rx`] enables it.
+    pub fn read(&self, buf: &mut [u8], arm: bool) -> Result<usize> {
         interrupt::free(|cs| {
             let out_buf = self.out_buf.as_ref().unwrap().borrow(cs);
 
@@ -181,10 +183,34 @@ impl<USB: UsbPeripheral> Endpoint<USB> {
 
             out_buf.read(&mut buf[0..count]);
 
-            self.set_stat_rx(cs, EndpointStatus::Valid);
+            if arm {
+                self.set_stat_rx(cs, EndpointStatus::Valid);
+            }
 
             Ok(count)
         })
+    }
+
+    /// Enables reception while `ready` and NAKs OUT packets otherwise.
+    ///
+    /// Only an idle endpoint is switched: a stalled one stays stalled, and one
+    /// holding an unread packet is left for `read`. The check and the toggle
+    /// use one register read, so a packet that lands just before the write is
+    /// not exposed to a second one.
+    pub fn gate_rx(&self, _cs: &CriticalSection, ready: bool) {
+        let (from, to) = if ready {
+            (EndpointStatus::Nak as u8, EndpointStatus::Valid as u8)
+        } else {
+            (EndpointStatus::Valid as u8, EndpointStatus::Nak as u8)
+        };
+        self.reg().modify(|r, w| {
+            let toggle = if r.ctr_rx().bit_is_clear() && r.stat_rx().bits() == from {
+                from ^ to
+            } else {
+                0
+            };
+            Self::set_invariant_values(w).stat_rx().bits(toggle)
+        });
     }
 
     pub fn read_reg(&self) -> usb::epr::R {

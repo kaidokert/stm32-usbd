@@ -1,5 +1,6 @@
 //! USB peripheral driver.
 
+use core::cell::Cell;
 use core::mem::{self, MaybeUninit};
 use cortex_m::interrupt::{self, Mutex};
 use usb_device::bus::{PollResult, UsbBusAllocator};
@@ -18,6 +19,8 @@ pub struct UsbBus<USB> {
     endpoints: [Endpoint<USB>; NUM_ENDPOINTS],
     ep_allocator: EndpointMemoryAllocator<USB>,
     max_endpoint: usize,
+    /// Latest [`UsbPeripheral::ep0_out_ready`] answer, taken by `poll`.
+    ep0_out_ready: Mutex<Cell<bool>>,
 }
 
 impl<USB: UsbPeripheral> UsbBus<USB> {
@@ -30,6 +33,7 @@ impl<USB: UsbPeripheral> UsbBus<USB> {
             regs: Mutex::new(UsbRegisters::new()),
             ep_allocator: EndpointMemoryAllocator::new(),
             max_endpoint: 0,
+            ep0_out_ready: Mutex::new(Cell::new(true)),
             endpoints: {
                 let mut endpoints: [MaybeUninit<Endpoint<USB>>; NUM_ENDPOINTS] =
                     unsafe { MaybeUninit::uninit().assume_init() };
@@ -218,6 +222,11 @@ impl<USB: UsbPeripheral> usb_device::bus::UsbBus for UsbBus<USB> {
 
     fn poll(&self) -> PollResult {
         interrupt::free(|cs| {
+            // Endpoint 0 OUT is VALID only while the peripheral reports ready.
+            let ready = self.peripheral.ep0_out_ready();
+            self.ep0_out_ready.borrow(cs).set(ready);
+            self.endpoints[0].gate_rx(cs, ready);
+
             let regs = self.regs.borrow(cs);
 
             let istr = regs.istr.read();
@@ -288,7 +297,12 @@ impl<USB: UsbPeripheral> usb_device::bus::UsbBus for UsbBus<USB> {
             return Err(UsbError::InvalidEndpoint);
         }
 
-        self.endpoints[ep_addr.index()].read(buf)
+        let ep = &self.endpoints[ep_addr.index()];
+        if ep_addr.index() == 0 {
+            interrupt::free(|cs| ep.read(buf, self.ep0_out_ready.borrow(cs).get()))
+        } else {
+            ep.read(buf, true)
+        }
     }
 
     fn set_stalled(&self, ep_addr: EndpointAddress, stalled: bool) {
@@ -303,6 +317,9 @@ impl<USB: UsbPeripheral> usb_device::bus::UsbBus for UsbBus<USB> {
                 (true, UsbDirection::In) => ep.set_stat_tx(cs, EndpointStatus::Stall),
                 (true, UsbDirection::Out) => ep.set_stat_rx(cs, EndpointStatus::Stall),
                 (false, UsbDirection::In) => ep.set_stat_tx(cs, EndpointStatus::Nak),
+                (false, UsbDirection::Out) if ep_addr.index() == 0 && !self.ep0_out_ready.borrow(cs).get() => {
+                    ep.set_stat_rx(cs, EndpointStatus::Nak)
+                }
                 (false, UsbDirection::Out) => ep.set_stat_rx(cs, EndpointStatus::Valid),
             };
         });
